@@ -21,10 +21,13 @@ jobs:
           TMB_APP_ID: ${{ secrets.TMB_APP_ID }}
           TMB_APP_KEY: ${{ secrets.TMB_APP_KEY }}
         run: python scripts/build.py
+      - name: Generar líneas AMB (T-mobilitat)
+        continue-on-error: true   # si falla, los recorridos de TMB se guardan igual
+        run: python scripts/build_amb.py
       - name: Guardar cambios
         run: |
           git config user.name "github-actions"
           git config user.email "github-actions@users.noreply.github.com"
           git add docs
-          git diff --cached --quiet || git commit -m "Recorridos TMB $(date +%F)"
+          git diff --cached --quiet || git commit -m "Recorridos TMB y AMB $(date +%F)"
           git push
