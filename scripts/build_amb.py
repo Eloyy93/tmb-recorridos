@@ -1,5 +1,5 @@
 """
-Genera las líneas de bus AMB a partir del GTFS completo de T-mobilitat.
+Genera las líneas de bus AMB y de FGC a partir del GTFS completo de T-mobilitat.
 
 Salida:
   docs/amb/index.json            lista de líneas (id, número, nombre, colores)
@@ -28,7 +28,11 @@ from build import rdp, parse_d  # noqa: E402
 
 OUT = os.path.join(os.path.dirname(__file__), "..", "docs", "amb")
 URL = os.environ.get("TMOB_GTFS_URL") or "https://t-mobilitat.cat/opendata/static/download/WBL/"
-PREFIX = "AMB_"
+OPS = {"AMB_": "AMB", "FGC_": "FGC"}  # prefijo de los IDs -> operador
+
+
+def op_of(x):
+    return next((v for k, v in OPS.items() if x.startswith(k)), None)
 
 
 class Src:
@@ -74,15 +78,16 @@ def main():
     # ---------- líneas AMB ----------
     routes = {}
     for r in src.rows("routes.txt"):
-        if r["route_id"].startswith(PREFIX):
+        if op_of(r["route_id"]):
             routes[r["route_id"]] = {
                 "id": r["route_id"],
-                "name": (r.get("route_short_name") or r["route_id"][len(PREFIX):]).strip(),
+                "op": op_of(r["route_id"]),
+                "name": (r.get("route_short_name") or r["route_id"].split("_", 1)[1]).strip(),
                 "long": (r.get("route_long_name") or "").strip(),
-                "color": "#" + ((r.get("route_color") or "ffaa00").strip() or "ffaa00"),
+                "color": "#" + ((r.get("route_color") or "").strip() or ("ffaa00" if op_of(r["route_id"]) == "AMB" else "0A57A3")),
                 "text": "#" + ((r.get("route_text_color") or "ffffff").strip() or "ffffff"),
             }
-    print(len(routes), "líneas AMB")
+    print(len(routes), "líneas AMB/FGC")
 
     trips = {t["trip_id"]: t for t in src.rows("trips.txt") if t["route_id"] in routes}
     services = {t["service_id"] for t in trips.values()}
@@ -131,16 +136,58 @@ def main():
         v.sort()
 
     used = {s for v in seq.values() for _, s in v}
-    stops = {r["stop_id"]: r for r in src.rows("stops.txt") if r["stop_id"] in used}
+    allst = {r["stop_id"]: r for r in src.rows("stops.txt") if op_of(r["stop_id"])}
+    stops = {k: r for k, r in allst.items() if k in used}
+    # FGC: los andenes se agrupan en su estación (parent_station)
+    for k, r in stops.items():
+        par = (r.get("parent_station") or "").strip()
+        if k.startswith("FGC_") and par in allst:
+            r["_code"] = par.split("_", 1)[1]
+            r["stop_name"] = allst[par]["stop_name"] or r["stop_name"]
 
     def code(sid):
+        if sid.startswith("FGC_"):
+            return stops.get(sid, {}).get("_code") or sid.split("_", 1)[1]
         c = (stops.get(sid, {}).get("stop_code") or "").strip()
         return c or re.sub(r"\D", "", sid).lstrip("0") or sid
 
     # ---------- patrones de viaje (para el tiempo real) ----------
+    # sentido: en FGC todos los viajes vienen con direction_id 0, así que se deduce
+    # comparando el orden de las estaciones con el recorrido más habitual de la línea
+    ref = {}
+    cnt_r = defaultdict(Counter)
+    for tid, v in seq.items():
+        if trips[tid]["route_id"].startswith("FGC_"):
+            cnt_r[trips[tid]["route_id"]][tuple(code(x) for _, x in v)] += 1
+    for rid, c in cnt_r.items():
+        ref[rid] = {cd: i for i, cd in enumerate(c.most_common(1)[0][0])}
+
+    def dir_of(tid):
+        t = trips[tid]
+        if t["route_id"] not in ref:
+            return t.get("direction_id") or "0"
+        r = ref[t["route_id"]]
+        ix = [r[code(x)] for _, x in seq[tid] if code(x) in r]
+        return "1" if len(ix) > 1 and ix[-1] < ix[0] else "0"
+
+    soon = set()
+    for i in range(-1, 9):  # viajes de ayer (madrugada) y de los próximos días (la tarea se ejecuta lunes y jueves)
+        soon |= active(date.today() + timedelta(days=i))
     pat_trips = defaultdict(list)
+    trip_map = defaultdict(dict)  # route -> trip_id -> patrón (solo FGC)
+    fgc_keys = {}
     for tid in seq:
-        pat_trips[tid.rsplit(".", 1)[0]].append(tid)
+        t = trips[tid]
+        if t["route_id"].startswith("AMB_"):
+            pat_trips[tid.rsplit(".", 1)[0]].append(tid)
+        else:
+            sig = (t["route_id"], tuple(seq[tid]))
+            if sig not in fgc_keys:
+                fgc_keys[sig] = t["route_id"] + "#" + str(len(fgc_keys))
+            key = fgc_keys[sig]
+            pat_trips[key].append(tid)
+            if t["service_id"] in soon:
+                trip_map[t["route_id"]][tid] = key
 
     patterns = defaultdict(dict)  # route -> key -> {d,h,q:[seq],c:[code]}
     for key, tids in pat_trips.items():
@@ -151,7 +198,7 @@ def main():
                 bysq[q][s] += 1
         qs = sorted(bysq)
         patterns[t0["route_id"]][key] = {
-            "d": t0.get("direction_id") or "0",
+            "d": dir_of(tids[0]),
             "h": t0.get("trip_headsign", ""),
             "q": qs,
             "c": [code(bysq[q].most_common(1)[0][0]) for q in qs],
@@ -166,11 +213,15 @@ def main():
 
     # ---------- recorrido más habitual por línea, día y sentido ----------
     out = {rid: {**info, "days": {}, "stops": {}, "patterns": patterns.get(rid, {})} for rid, info in routes.items()}
+    for rid, m in trip_map.items():
+        out[rid]["trips"] = m
+        used_keys = set(m.values())
+        out[rid]["patterns"] = {k: v for k, v in out[rid]["patterns"].items() if k in used_keys}
     for daytype, svc in act.items():
         groups = defaultdict(list)
         for tid, t in trips.items():
             if t["service_id"] in svc and tid in seq:
-                groups[(t["route_id"], t.get("direction_id") or "0")].append(tid)
+                groups[(t["route_id"], dir_of(tid))].append(tid)
         for (rid, direction), tids in sorted(groups.items()):
             cnt = Counter(tuple(s for _, s in seq[t]) for t in tids)
             pat, n = cnt.most_common(1)[0]
@@ -194,7 +245,7 @@ def main():
         codes = {c for p in data["patterns"].values() for c in p["c"]}
         for sid, r in stops.items():
             c = code(sid)
-            if c in codes and c not in data["stops"] and sid.startswith(PREFIX):
+            if c in codes and c not in data["stops"] and sid.startswith(rid.split("_")[0] + "_"):
                 data["stops"][c] = [r["stop_name"], round(float(r["stop_lat"]), 6), round(float(r["stop_lon"]), 6)]
 
     os.makedirs(os.path.join(OUT, "lines"), exist_ok=True)
@@ -206,17 +257,17 @@ def main():
         data["generated"] = gen
         with open(os.path.join(OUT, "lines", rid + ".json"), "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
-        index.append({k: data[k] for k in ("id", "name", "long", "color", "text")})
+        index.append({k: data[k] for k in ("id", "op", "name", "long", "color", "text")})
 
     def sk(x):
         m = re.match(r"([A-Za-z]*)(\d*)", x["name"])
-        return (m.group(1), int(m.group(2) or 0), x["name"])
+        return (x["op"], m.group(1), int(m.group(2) or 0), x["name"])
 
     index.sort(key=sk)
     with open(os.path.join(OUT, "index.json"), "w", encoding="utf-8") as f:
         json.dump({"generated": gen, "dates": {k: str(d) if d else None for k, d in pick.items()},
                    "lines": index}, f, ensure_ascii=False, separators=(",", ":"))
-    print(len(index), "líneas AMB generadas")
+    print(len(index), "líneas AMB/FGC generadas")
 
 
 if __name__ == "__main__":
